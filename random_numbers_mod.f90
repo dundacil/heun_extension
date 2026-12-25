@@ -1,278 +1,388 @@
+! =============================================================================
+!  random_numbers_mod.f90
+!
+!  PCG64-DXSM pseudo-random generator (O'Neill; the default generator of
+!  NumPy >= 1.21 as numpy.random.PCG64DXSM) plus non-uniform deviates.
+!  The raw 64-bit output is bit-identical to NumPy's PCG64DXSM for the same
+!  128-bit (state, increment) pair; see test_random_numbers.f90.
+!
+!  Two ways to use it:
+!
+!  1) Object API (recommended; thread-safe, reproducible):
+!        type(rng_t) :: r
+!        call rng_seed(r, seed, stream)        ! one object per walker / thread
+!        x = rng_uniform(r); g = rng_normal(r) ; ...
+!     Different (seed, stream) pairs give different 128-bit states AND
+!     different increments, so streams are statistically independent.
+!     rng_advance(r, n) jumps ahead by n draws in O(log n) operations.
+!
+!  2) Legacy API (same names as before: ran2, rnor, power, levy, expdev,
+!     pcg_random, init_random_numbers). The hidden global generator is
+!     OpenMP THREADPRIVATE: call init_random_numbers inside the parallel
+!     region, once per thread (it adds the thread number to the stream).
+!
+!  Compile with gfortran (needs 128-bit integers, i.e. integer(16)):
+!     gfortran -O3 -fwrapv [-fopenmp] precision_kind_mod.f90 random_numbers_mod.f90 ...
+!  -fwrapv is REQUIRED: the generator relies on two's-complement wrap-around
+!  of 128-bit integer multiplication. Intel ifx/ifort do not provide 128-bit
+!  integers, so this module compiles with gfortran only.
+! =============================================================================
 module pcg64_module
+  use, intrinsic :: iso_fortran_env, only: int64
   implicit none
   private
-  public :: pcg64_state, pcg64_init, pcg64_next_u64, pcg64_next_f64
+  public :: i128, rng_t, pcg64_set_state, pcg64_next_u64, pcg64_advance
 
-  ! 128-bit integer, 64-bit integer, and 64-bit real kinds
-  integer, parameter :: i128 = selected_int_kind(38)
-  integer, parameter :: i64  = selected_int_kind(18)
-  integer, parameter :: r64  = selected_real_kind(15, 307)
+  integer, parameter :: i128 = selected_int_kind(38)   ! -1 (compile error) if not supported
 
-  ! PCG64 LCG Multiplier (0x2360ED051FC65DA44385DF649FCCF645)
-  integer(i128), parameter :: PCG_MULT = 47054244927992906478985114704771449669_i128
-  ! DXSM Permutation Multiplier (0xDA942042E4DD58B5)
-  integer(i128), parameter :: DXSM_MULT = 15750247268752932021_i128
+  ! LCG multiplier of PCG64-DXSM ("cheap multiplier", 64 bit): 0xDA942042E4DD58B5
+  integer(i128), parameter :: CHEAP_MULT = 15750249268501108917_i128
+  integer(i128), parameter :: MASK64 = 18446744073709551615_i128     ! 2**64 - 1
+  integer(i128), parameter :: TWO63  = 9223372036854775808_i128      ! 2**63
+  integer(i128), parameter :: TWO64  = 18446744073709551616_i128     ! 2**64
 
-  ! Thread-local state object
-  type :: pcg64_state
+  type :: rng_t
      integer(i128) :: state = 0_i128
-     integer(i128) :: inc   = 1_i128
-  end type pcg64_state
+     integer(i128) :: inc   = 1_i128          ! must be odd
+     logical       :: have_normal = .false.   ! Box-Muller cache (per object)
+     real(kind(1.d0)) :: spare_normal = 0.d0
+     integer(int64) :: seed = 0_int64, stream = 0_int64   ! as passed to rng_seed
+  end type rng_t
 
 contains
 
-  ! Initialize generator state and stream ID for thread-safe parallel usage
-  subroutine pcg64_init(rng, seed, seq)
-    type(pcg64_state), intent(out) :: rng
-    integer(i64), intent(in)       :: seed
-    integer(i64), intent(in)       :: seq
+  ! Set the raw 128-bit state and increment (as NumPy's bit_generator.state).
+  subroutine pcg64_set_state(r, state, inc)
+    type(rng_t), intent(inout) :: r
+    integer(i128), intent(in) :: state, inc
+    r%state = state
+    r%inc = ior(inc, 1_i128)
+    r%have_normal = .false.
+  end subroutine pcg64_set_state
 
-    ! Increment must be odd: inc = (seq << 1) | 1
-    rng%inc = ishft(int(seq, i128), 1) + 1_i128
-    rng%state = 0_i128
+  ! Reinterpret the low 64 bits of a 128-bit value as a signed 64-bit integer
+  pure function low64(x) result(res)
+    integer(i128), intent(in) :: x
+    integer(int64) :: res
+    integer(i128) :: y
+    y = iand(x, MASK64)
+    if (y >= TWO63) y = y - TWO64
+    res = int(y, int64)
+  end function low64
 
-    ! Step LCG to load initial state
-    rng%state = rng%state * PCG_MULT + rng%inc
-    rng%state = rng%state + int(seed, i128)
-    rng%state = rng%state * PCG_MULT + rng%inc
-  end subroutine pcg64_init
-
-  ! Generate next 64-bit pseudo-random unsigned integer
-  function pcg64_next_u64(rng) result(res)
-    type(pcg64_state), intent(inout) :: rng
-    integer(i64) :: res
-    integer(i128) :: old_state, hi, xorshifted
-
-    old_state = rng%state
-    ! Advance LCG 128-bit state
-    rng%state = old_state * PCG_MULT + rng%inc
-
-    ! PCG64-DXSM output permutation
-    hi = ishft(old_state, -64)
-    xorshifted = ieor(hi, ishft(hi, -32))
-    xorshifted = xorshifted * DXSM_MULT
-    res = int(ieor(xorshifted, ishft(rng%state, -64)), i64)
+  ! Next raw 64-bit output (bit pattern of an unsigned 64-bit integer)
+  function pcg64_next_u64(r) result(res)
+    type(rng_t), intent(inout) :: r
+    integer(int64) :: res
+    integer(i128) :: hi, lo
+    hi = iand(ishft(r%state, -64), MASK64)        ! output uses the pre-iterated state
+    lo = ior(iand(r%state, MASK64), 1_i128)
+    hi = ieor(hi, ishft(hi, -32))
+    hi = iand(hi*CHEAP_MULT, MASK64)
+    hi = ieor(hi, ishft(hi, -48))
+    hi = hi*lo                                    ! low 64 bits kept by low64
+    r%state = r%state*CHEAP_MULT + r%inc          ! 128-bit LCG step, wraps mod 2**128
+    res = low64(hi)
   end function pcg64_next_u64
 
-  ! Generate double precision float in uniform [0.0, 1.0) interval
-  function pcg64_next_f64(rng) result(res)
-    type(pcg64_state), intent(inout) :: rng
-    real(r64) :: res
-    integer(i64) :: raw
-
-    raw = pcg64_next_u64(rng)
-    ! Extract upper 53 bits using logical right shift and scale by 2^(-53)
-    res = real(ishft(raw, -11), r64) * (1.0_r64 / 9007199254740992.0_r64)
-  end function pcg64_next_f64
+  ! Jump ahead by delta >= 0 draws (Brown's algorithm), O(log delta)
+  subroutine pcg64_advance(r, delta)
+    type(rng_t), intent(inout) :: r
+    integer(i128), intent(in) :: delta
+    integer(i128) :: acc_mult, acc_plus, cur_mult, cur_plus, d
+    acc_mult = 1_i128; acc_plus = 0_i128
+    cur_mult = CHEAP_MULT; cur_plus = r%inc; d = delta
+    do while (d > 0_i128)
+       if (iand(d, 1_i128) == 1_i128) then
+          acc_mult = acc_mult*cur_mult
+          acc_plus = acc_plus*cur_mult + cur_plus
+       end if
+       cur_plus = (cur_mult + 1_i128)*cur_plus
+       cur_mult = cur_mult*cur_mult
+       d = ishft(d, -1)
+    end do
+    r%state = acc_mult*r%state + acc_plus
+    r%have_normal = .false.
+  end subroutine pcg64_advance
 
 end module pcg64_module
 
-MODULE random_numbers_mod
-  USE, INTRINSIC :: ISO_FORTRAN_ENV, ONLY: INT32, INT64, REAL64
-  USE pcg64_module, ONLY: pcg64_state, pcg64_init, pcg64_next_f64
-  IMPLICIT NONE
-  PRIVATE
 
-  PUBLIC :: init_random_numbers, pcg_random, get_host_id
-  PUBLIC :: ran2, rnor, power, levy, expdev
+module random_numbers_mod
+  use, intrinsic :: iso_fortran_env, only: int32, int64
+  use precision_kind_mod, only: dp
+  use pcg64_module
+  implicit none
+  private
 
-  ! Precision kind matching precision_kind_mod
-  INTEGER, PARAMETER :: dp = REAL64
+  ! ---- object API ----
+  public :: rng_t, rng_seed, rng_u64, rng_uniform, rng_uniform_open, rng_normal, &
+            rng_exponential, rng_power, rng_levy, rng_advance, pcg64_set_state
+  ! ---- legacy API (global, threadprivate generator) ----
+  public :: init_random_numbers, pcg_random, get_host_id, get_seed_used
+  public :: ran2, rnor, power, levy, expdev
 
-  ! Rank-local PCG64 state instance
-  TYPE(pcg64_state), SAVE :: global_rng
+  real(dp), parameter :: PI = 3.14159265358979323846264338327950288_dp
+  real(dp), parameter :: TWO_M53 = 1.0_dp/9007199254740992.0_dp          ! 2**-53
 
-CONTAINS
+  type(rng_t), save :: global_rng
+  logical, save :: global_ready = .false.
+  !$omp threadprivate(global_rng, global_ready)
 
-  ! ===========================================================================
-  ! Generate positive 32-bit integer hash from hostname / username
-  ! ===========================================================================
-  INTEGER FUNCTION get_host_id()
-    CHARACTER(LEN=128) :: hostname
-    INTEGER :: status, i
-    INTEGER(INT32) :: host_hash
-
-    CALL get_environment_variable('HOSTNAME', hostname, status=status)
-    IF (status /= 0) THEN
-      CALL get_environment_variable('USER', hostname, status=status)
-    END IF
-
-    host_hash = 0_INT32
-    DO i = 1, LEN_TRIM(hostname)
-      host_hash = host_hash + IACHAR(hostname(i:i))
-    END DO
-
-    get_host_id = ABS(host_hash) + 1
-  END FUNCTION get_host_id
+contains
 
   ! ===========================================================================
-  ! Initialize PCG64 using Date/Time, Host ID, and MPI Rank
+  !  Seeding
   ! ===========================================================================
-  SUBROUTINE init_random_numbers(rank, custom_seed)
-    INTEGER, INTENT(IN) :: rank
-    INTEGER(INT64), INTENT(IN), OPTIONAL :: custom_seed
+  ! SplitMix64 step (Steele, Lea, Flood 2014); used only to expand seeds
+  function splitmix64(x) result(z)
+    integer(int64), intent(inout) :: x
+    integer(int64) :: z
+    x = x + int(z'9E3779B97F4A7C15', int64)
+    z = x
+    z = ieor(z, ishft(z, -30))*int(z'BF58476D1CE4E5B9', int64)
+    z = ieor(z, ishft(z, -27))*int(z'94D049BB133111EB', int64)
+    z = ieor(z, ishft(z, -31))
+  end function splitmix64
 
-    INTEGER :: values(8)
-    INTEGER(INT64) :: base_seed, stream_seq
-    INTEGER :: host_id
+  pure function u64_to_i128(x) result(y)       ! unsigned reinterpretation
+    integer(int64), intent(in) :: x
+    integer(i128) :: y
+    y = int(x, i128)
+    if (y < 0_i128) y = y + 18446744073709551616_i128
+  end function u64_to_i128
 
-    host_id = get_host_id()
+  ! Seed object r from (seed, stream). Both the 128-bit state and the odd
+  ! increment are derived by hashing (seed, stream), so neighbouring stream
+  ! numbers give unrelated generators.
+  subroutine rng_seed(r, seed, stream)
+    type(rng_t), intent(out) :: r
+    integer(int64), intent(in) :: seed
+    integer(int64), intent(in), optional :: stream
+    integer(int64) :: x, w(4), s
+    integer :: i
+    s = 0_int64; if (present(stream)) s = stream
+    x = ieor(seed, splitmix64_const(s))
+    do i = 1, 4
+       w(i) = splitmix64(x)
+    end do
+    r%state = ior(ishft(u64_to_i128(w(1)), 64), u64_to_i128(w(2)))
+    r%inc   = ior(ior(ishft(u64_to_i128(w(3)), 64), u64_to_i128(w(4))), 1_i128)
+    r%have_normal = .false.
+    r%seed = seed; r%stream = s
+    x = pcg64_next_u64(r)          ! discard first output
+  end subroutine rng_seed
 
-    IF (PRESENT(custom_seed)) THEN
-      base_seed = custom_seed
-    ELSE
-      ! Retrieve wall-clock time array:
-      ! values(3)=day, values(5)=hour, values(6)=min, values(7)=sec, values(8)=ms
-      CALL DATE_AND_TIME(VALUES=values)
+  function splitmix64_const(s) result(z)        ! hash of the stream number
+    integer(int64), intent(in) :: s
+    integer(int64) :: z, x
+    x = s*int(z'D1B54A32D192ED03', int64)
+    z = splitmix64(x)
+  end function splitmix64_const
 
-      ! Unique 64-bit seed combining time and host ID
-      base_seed = INT(values(8), INT64) &
-                + INT(values(7), INT64) * 1000_INT64 &
-                + INT(values(6), INT64) * 60000_INT64 &
-                + INT(values(5), INT64) * 3600000_INT64 &
-                + INT(values(3), INT64) * 86400000_INT64 &
-                + INT(host_id, INT64)   * 1000000000_INT64
-    END IF
-
-    ! Unique stream sequence ID per process across different machines
-    stream_seq = INT(host_id, INT64) * 1000000_INT64 + INT(rank + 1, INT64)
-
-    CALL pcg64_init(global_rng, base_seed, stream_seq)
-  END SUBROUTINE init_random_numbers
-
-  ! ===========================================================================
-  ! Uniform double-precision float in [0, 1)
-  ! ===========================================================================
-  FUNCTION pcg_random() RESULT(random_val)
-    REAL(dp) :: random_val
-    random_val = REAL(pcg64_next_f64(global_rng), dp)
-  END FUNCTION pcg_random
-
-  ! ===========================================================================
-  ! Legacy ran2 interface wrapper
-  ! ===========================================================================
-  FUNCTION ran2(idum) RESULT(random_val)
-    INTEGER, INTENT(INOUT), OPTIONAL :: idum
-    REAL(dp) :: random_val
-
-    IF (PRESENT(idum)) THEN
-      IF (idum < 0) THEN
-        CALL pcg64_init(global_rng, INT(ABS(idum), INT64), 1_INT64)
-        idum = 1
-      END IF
-    END IF
-
-    random_val = pcg_random()
-  END FUNCTION ran2
+  subroutine rng_advance(r, n)
+    type(rng_t), intent(inout) :: r
+    integer(int64), intent(in) :: n
+    call pcg64_advance(r, int(n, i128))
+  end subroutine rng_advance
 
   ! ===========================================================================
-  ! Normal (Gaussian) distribution
+  !  Object API: deviates
   ! ===========================================================================
-  FUNCTION rnor(idum) RESULT(normal_deviate)
-    INTEGER, INTENT(INOUT), OPTIONAL :: idum
-    REAL(dp) :: normal_deviate
+  function rng_u64(r) result(res)
+    type(rng_t), intent(inout) :: r
+    integer(int64) :: res
+    res = pcg64_next_u64(r)
+  end function rng_u64
 
-    REAL(dp), PARAMETER :: TWopi = 8.0_dp * ATAN(1.0_dp)
-    INTEGER, SAVE :: iv_saved = 0
-    REAL(dp), SAVE :: r_saved, t_saved
-    REAL(dp) :: u1, u2
-    
-    IF (PRESENT(idum)) CONTINUE ! Evita il warning di "unused dummy argument"
-    
-    IF (iv_saved == 0) THEN
-      u1 = pcg_random()
-      DO WHILE (u1 == 0.0_dp)
-        u1 = pcg_random()
-      END DO
-      u2 = pcg_random()
+  function rng_uniform(r) result(u)                 ! [0, 1), multiples of 2**-53
+    type(rng_t), intent(inout) :: r
+    real(dp) :: u
+    u = real(ishft(pcg64_next_u64(r), -11), dp)*TWO_M53
+  end function rng_uniform
 
-      r_saved = SQRT(-2.0_dp * LOG(u1))
-      t_saved = TWopi * u2
+  function rng_uniform_open(r) result(u)            ! (0, 1): safe for log, x**(-a)
+    type(rng_t), intent(inout) :: r
+    real(dp) :: u
+    u = (real(ishft(pcg64_next_u64(r), -11), dp) + 0.5_dp)*TWO_M53
+  end function rng_uniform_open
 
-      normal_deviate = r_saved * COS(t_saved)
-      iv_saved = 1
-    ELSE
-      normal_deviate = r_saved * SIN(t_saved)
-      iv_saved = 0
-    END IF
-  END FUNCTION rnor
+!  function rng_normal(r) result(g)                  ! N(0,1), Box-Muller, cached pair
+!    type(rng_t), intent(inout) :: r
+!    real(dp) :: g, rad, phi
+!    if (r%have_normal) then
+!       g = r%spare_normal; r%have_normal = .false.; return
+!    end if
+!    rad = sqrt(-2.0_dp*log(rng_uniform_open(r)))
+!    phi = 2.0_dp*PI*rng_uniform(r)
+!    g = rad*cos(phi)
+!    r%spare_normal = rad*sin(phi); r%have_normal = .true.
+!  end function rng_normal
+  
+  function rng_normal(r) result(g)                  ! N(0,1), Marsaglia polar, cached pair
+    type(rng_t), intent(inout) :: r
+    real(dp) :: g, u1, u2, s, fac
+
+    if (r%have_normal) then
+       g = r%spare_normal
+       r%have_normal = .false.
+       return
+    end if
+
+    do
+       u1 = 2.0_dp * rng_uniform(r) - 1.0_dp        ! (-1, 1)
+       u2 = 2.0_dp * rng_uniform(r) - 1.0_dp
+       s  = u1*u1 + u2*u2
+       if (s > 0.0_dp .and. s < 1.0_dp) exit
+    end do
+
+    fac = sqrt(-2.0_dp * log(s) / s)
+    g = u1 * fac
+    r%spare_normal = u2 * fac
+    r%have_normal  = .true.
+  end function rng_normal
+
+  function rng_exponential(r) result(e)             ! Exp(1)
+    type(rng_t), intent(inout) :: r
+    real(dp) :: e
+    e = -log(rng_uniform_open(r))
+  end function rng_exponential
+
+  ! t0*(U**alpha - 1), U uniform on (0,1). For alpha < 0 this is a Pareto-type
+  ! (Lomax) deviate with P(X > x) = (1 + x/t0)**(1/alpha), x >= 0.
+  function rng_power(r, alpha, t0) result(x)
+    type(rng_t), intent(inout) :: r
+    real(dp), intent(in) :: alpha, t0
+    real(dp) :: x
+    x = t0*(rng_uniform_open(r)**alpha - 1.0_dp)
+  end function rng_power
+
+  ! Stable deviate S(alpha, beta, sigma, mu) in the Samorodnitsky-Taqqu (S1)
+  ! parameterisation, by the Chambers-Mallows-Stuck method (as in
+  ! scipy.stats.levy_stable with its default S1 parameterisation).
+  ! 0 < alpha <= 2, -1 <= beta <= 1, sigma > 0.
+  function rng_levy(r, alpha, sigma, beta, mu) result(x)
+    type(rng_t), intent(inout) :: r
+    real(dp), intent(in) :: alpha, sigma, beta, mu
+    real(dp) :: x, v, w, b, s, hp
+    hp = 0.5_dp*PI
+    v = PI*(rng_uniform_open(r) - 0.5_dp)          ! uniform on (-pi/2, pi/2)
+    w = rng_exponential(r)
+    if (alpha /= 1.0_dp) then
+       b = atan(beta*tan(hp*alpha))/alpha
+       s = (1.0_dp + (beta*tan(hp*alpha))**2)**(0.5_dp/alpha)
+       x = s*sin(alpha*(v + b))/cos(v)**(1.0_dp/alpha) &
+             *(cos(v - alpha*(v + b))/w)**((1.0_dp - alpha)/alpha)
+       x = sigma*x + mu
+    else
+       x = ((hp + beta*v)*tan(v) - beta*log(hp*w*cos(v)/(hp + beta*v)))/hp
+       x = sigma*x + beta*sigma*log(sigma)/hp + mu
+    end if
+  end function rng_levy
 
   ! ===========================================================================
-  ! Power-law distribution
+  !  Legacy API on a hidden, OpenMP-threadprivate generator
   ! ===========================================================================
-  FUNCTION power(idum, alpha, t0) RESULT(power_val)
-    REAL(dp), INTENT(IN) :: alpha, t0
-    INTEGER, INTENT(INOUT), OPTIONAL :: idum
-    REAL(dp) :: power_val
+  ! FNV-1a 64-bit hash of the host name (falls back to USER); positive int32
+  integer function get_host_id()
+    character(len=256) :: name
+    integer :: status, i
+    integer(int64) :: hsh
+    call get_environment_variable('HOSTNAME', name, status=status)
+    if (status /= 0 .or. len_trim(name) == 0) call get_environment_variable('USER', name, status=status)
+    if (status /= 0) name = 'unknown'
+    hsh = int(z'CBF29CE484222325', int64)
+    do i = 1, len_trim(name)
+       hsh = ieor(hsh, int(iachar(name(i:i)), int64))*1099511628211_int64
+    end do
+    get_host_id = int(iand(ieor(hsh, ishft(hsh, -32)), 2147483647_int64), int32)
+  end function get_host_id
 
-    IF (PRESENT(idum)) CONTINUE ! Evita il warning di "unused dummy argument"
-    
-    power_val = t0 * (pcg_random()**alpha - 1.0_dp)
-  END FUNCTION power
+  ! Initialise the global generator of the calling thread.
+  !  rank        : MPI rank (0 if serial)
+  !  custom_seed : fixed seed for reproducible runs; if absent a seed is taken
+  !                from the clock (retrieve it with get_seed_used() and print it!)
+  ! Under OpenMP call it inside the parallel region; the stream is then
+  ! (host, rank, thread), all hashed into the 128-bit increment.
+  subroutine init_random_numbers(rank, custom_seed)
+    !$ use omp_lib, only: omp_get_thread_num
+    integer, intent(in) :: rank
+    integer(int64), intent(in), optional :: custom_seed
+    integer :: values(8), tid
+    integer(int64) :: base_seed, stream, cnt
+    tid = 0
+    !$ tid = omp_get_thread_num()
+    if (present(custom_seed)) then
+       base_seed = custom_seed
+       stream = int(rank, int64)*65536_int64 + tid       ! reproducible: no host dependence
+    else
+       call date_and_time(values=values)
+       call system_clock(cnt)
+       base_seed = ieor(int(values(1), int64)*31622400000_int64 + int(values(2), int64)*2678400000_int64 &
+                      + int(values(3), int64)*86400000_int64 + int(values(5), int64)*3600000_int64 &
+                      + int(values(6), int64)*60000_int64 + int(values(7), int64)*1000_int64 &
+                      + int(values(8), int64), cnt)
+       stream = ieor(int(get_host_id(), int64)*4294967296_int64, int(rank, int64)*65536_int64 + tid)
+    end if
+    call rng_seed(global_rng, base_seed, stream)
+    global_ready = .true.
+  end subroutine init_random_numbers
 
-  ! ===========================================================================
-  ! Stable Lévy distribution
-  ! ===========================================================================
-  FUNCTION levy(idum, alpha, sigma, beta, mu) RESULT(levy_val)
-    REAL(dp), INTENT(IN) :: alpha, sigma, beta, mu
-    INTEGER, INTENT(INOUT), OPTIONAL :: idum
-    REAL(dp) :: levy_val
+  function get_seed_used() result(s)
+    integer(int64) :: s
+    s = global_rng%seed
+  end function get_seed_used
 
-    REAL(dp), PARAMETER :: pihalf = 2.0_dp * ATAN(1.0_dp)
-    LOGICAL, SAVE :: is_initialized = .FALSE.
-    REAL(dp), SAVE :: balbe, salbe, scale, alphainv
-    REAL(dp) :: v, w, u1, u2
+  subroutine ensure_ready()
+    if (.not. global_ready) call init_random_numbers(0, 1_int64)   ! deterministic default
+  end subroutine ensure_ready
 
-    IF (.NOT. is_initialized) THEN
-      IF (alpha /= 1.0_dp) THEN
-        balbe = ATAN(beta * TAN(pihalf * alpha)) / alpha
-        salbe = (1.0_dp + (beta * TAN(pihalf * alpha))**2)**(0.5_dp / alpha)
-      END IF
-      scale = sigma * beta * LOG(sigma) / pihalf + mu
-      alphainv = 1.0_dp / alpha
-      is_initialized = .TRUE.
-    END IF
+  function pcg_random() result(u)                   ! [0, 1)
+    real(dp) :: u
+    call ensure_ready(); u = rng_uniform(global_rng)
+  end function pcg_random
 
-    IF (PRESENT(idum)) CONTINUE ! Evita il warning di "unused dummy argument"
-    
-    u1 = pcg_random()
-    u2 = pcg_random()
-    DO WHILE (u2 == 0.0_dp)
-      u2 = pcg_random()
-    END DO
+  ! Uniform (0,1). idum < 0 reseeds with |idum| (Numerical-Recipes convention).
+  function ran2(idum) result(u)
+    integer, intent(inout), optional :: idum
+    real(dp) :: u
+    if (present(idum)) then
+       if (idum < 0) then
+          call rng_seed(global_rng, int(abs(idum), int64), 0_int64)
+          global_ready = .true.; idum = 1
+       end if
+    end if
+    call ensure_ready(); u = rng_uniform_open(global_rng)
+  end function ran2
 
-    v = pihalf - 2.0_dp * pihalf * u1
-    w = -LOG(u2)
+  function rnor(idum) result(g)
+    integer, intent(inout), optional :: idum
+    real(dp) :: g
+    if (present(idum)) continue
+    call ensure_ready(); g = rng_normal(global_rng)
+  end function rnor
 
-    IF (alpha == 1.0_dp) THEN
-      levy_val = ((pihalf + beta * v) * TAN(v) - &
-                 beta * LOG(w * COS(v) / (pihalf + beta * v))) / pihalf
-      levy_val = sigma * levy_val + scale
-    ELSE
-      levy_val = salbe * SIN(alpha * (v + balbe)) / (COS(v))**alphainv * &
-                (COS(v - alpha * (v + balbe)) / w)**((1.0_dp - alpha) * alphainv)
-      levy_val = sigma * levy_val + mu
-    END IF
-  END FUNCTION levy
+  function expdev(idum) result(e)
+    integer, intent(inout), optional :: idum
+    real(dp) :: e
+    if (present(idum)) continue
+    call ensure_ready(); e = rng_exponential(global_rng)
+  end function expdev
 
-  ! ===========================================================================
-  ! Exponential distribution
-  ! ===========================================================================
-  FUNCTION expdev(idum) RESULT(expdev_val)
-    INTEGER, INTENT(INOUT), OPTIONAL :: idum
-    REAL(dp) :: expdev_val
-    REAL(dp) :: y
+  function power(idum, alpha, t0) result(x)
+    real(dp), intent(in) :: alpha, t0
+    integer, intent(inout), optional :: idum
+    real(dp) :: x
+    if (present(idum)) continue
+    call ensure_ready(); x = rng_power(global_rng, alpha, t0)
+  end function power
 
-    IF (PRESENT(idum)) CONTINUE ! Evita il warning di "unused dummy argument"
-    
-    DO
-      y = pcg_random()
-      IF (y > 0.0_dp) EXIT
-    END DO
+  function levy(idum, alpha, sigma, beta, mu) result(x)
+    real(dp), intent(in) :: alpha, sigma, beta, mu
+    integer, intent(inout), optional :: idum
+    real(dp) :: x
+    if (present(idum)) continue
+    call ensure_ready(); x = rng_levy(global_rng, alpha, sigma, beta, mu)
+  end function levy
 
-    expdev_val = -LOG(y)
-  END FUNCTION expdev
-
-END MODULE random_numbers_mod
-
-
+end module random_numbers_mod
